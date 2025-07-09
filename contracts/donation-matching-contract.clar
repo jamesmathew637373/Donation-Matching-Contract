@@ -7,6 +7,9 @@
 (define-constant err-campaign-not-ended (err u105))
 (define-constant err-already-withdrawn (err u106))
 (define-constant err-no-donations (err u107))
+(define-constant err-milestone-not-found (err u108))
+(define-constant err-milestone-already-completed (err u109))
+(define-constant err-milestone-not-reached (err u110))
 
 (define-map campaigns
   { campaign-id: uint }
@@ -32,6 +35,22 @@
 (define-map campaign-donors
   { campaign-id: uint }
   { donor-list: (list 100 principal) }
+)
+
+(define-map campaign-milestones
+  { campaign-id: uint, milestone-id: uint }
+  {
+    description: (string-ascii 100),
+    target-amount: uint,
+    completed: bool,
+    completion-block: uint,
+    withdrawn: bool
+  }
+)
+
+(define-map campaign-milestone-count
+  { campaign-id: uint }
+  { count: uint }
 )
 
 (define-data-var next-campaign-id uint u1)
@@ -71,6 +90,11 @@
     (map-set campaign-donors
       { campaign-id: campaign-id }
       { donor-list: (list) }
+    )
+    
+    (map-set campaign-milestone-count
+      { campaign-id: campaign-id }
+      { count: u0 }
     )
     
     (var-set next-campaign-id (+ campaign-id u1))
@@ -182,6 +206,79 @@
   )
 )
 
+(define-public (create-milestone (campaign-id uint) (description (string-ascii 100)) (target-amount uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (milestone-count-data (default-to { count: u0 } (map-get? campaign-milestone-count { campaign-id: campaign-id })))
+      (milestone-id (get count milestone-count-data))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (get active campaign) err-campaign-ended)
+    (asserts! (> target-amount u0) err-invalid-amount)
+    (asserts! (<= target-amount (get goal campaign)) err-invalid-amount)
+    
+    (map-set campaign-milestones
+      { campaign-id: campaign-id, milestone-id: milestone-id }
+      {
+        description: description,
+        target-amount: target-amount,
+        completed: false,
+        completion-block: u0,
+        withdrawn: false
+      }
+    )
+    
+    (map-set campaign-milestone-count
+      { campaign-id: campaign-id }
+      { count: (+ milestone-id u1) }
+    )
+    
+    (ok milestone-id)
+  )
+)
+
+(define-public (complete-milestone (campaign-id uint) (milestone-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (milestone (unwrap! (map-get? campaign-milestones { campaign-id: campaign-id, milestone-id: milestone-id }) err-milestone-not-found))
+      (total-raised (+ (get total-donations campaign) (get total-matched campaign)))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (not (get completed milestone)) err-milestone-already-completed)
+    (asserts! (>= total-raised (get target-amount milestone)) err-milestone-not-reached)
+    
+    (map-set campaign-milestones
+      { campaign-id: campaign-id, milestone-id: milestone-id }
+      (merge milestone { completed: true, completion-block: stacks-block-height })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (withdraw-milestone-funds (campaign-id uint) (milestone-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (milestone (unwrap! (map-get? campaign-milestones { campaign-id: campaign-id, milestone-id: milestone-id }) err-milestone-not-found))
+    )
+    (asserts! (is-eq tx-sender (get beneficiary campaign)) err-owner-only)
+    (asserts! (get completed milestone) err-milestone-not-reached)
+    (asserts! (not (get withdrawn milestone)) err-already-withdrawn)
+    
+    (try! (as-contract (stx-transfer? (get target-amount milestone) tx-sender (get beneficiary campaign))))
+    
+    (map-set campaign-milestones
+      { campaign-id: campaign-id, milestone-id: milestone-id }
+      (merge milestone { withdrawn: true })
+    )
+    
+    (ok (get target-amount milestone))
+  )
+)
+
 (define-read-only (get-campaign (campaign-id uint))
   (map-get? campaigns { campaign-id: campaign-id })
 )
@@ -224,4 +321,32 @@
 
 (define-read-only (get-contract-balance)
   (stx-get-balance (as-contract tx-sender))
+)
+
+(define-read-only (get-milestone (campaign-id uint) (milestone-id uint))
+  (map-get? campaign-milestones { campaign-id: campaign-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-milestone-count (campaign-id uint))
+  (map-get? campaign-milestone-count { campaign-id: campaign-id })
+)
+
+(define-read-only (get-milestone-progress (campaign-id uint) (milestone-id uint))
+  (match (map-get? campaign-milestones { campaign-id: campaign-id, milestone-id: milestone-id })
+    milestone
+      (match (map-get? campaigns { campaign-id: campaign-id })
+        campaign
+          (some {
+            description: (get description milestone),
+            target-amount: (get target-amount milestone),
+            current-amount: (+ (get total-donations campaign) (get total-matched campaign)),
+            completed: (get completed milestone),
+            completion-block: (get completion-block milestone),
+            withdrawn: (get withdrawn milestone),
+            percentage: (/ (* (+ (get total-donations campaign) (get total-matched campaign)) u100) (get target-amount milestone))
+          })
+        none
+      )
+    none
+  )
 )
