@@ -10,6 +10,9 @@
 (define-constant err-milestone-not-found (err u108))
 (define-constant err-milestone-already-completed (err u109))
 (define-constant err-milestone-not-reached (err u110))
+(define-constant err-refund-not-found (err u111))
+(define-constant err-refund-already-processed (err u112))
+(define-constant err-refund-not-allowed (err u113))
 
 (define-map campaigns
   { campaign-id: uint }
@@ -51,6 +54,18 @@
 (define-map campaign-milestone-count
   { campaign-id: uint }
   { count: uint }
+)
+
+(define-map refund-requests
+  { campaign-id: uint, donor: principal }
+  {
+    amount: uint,
+    matched-amount: uint,
+    request-block: uint,
+    reason: (string-ascii 100),
+    approved: bool,
+    processed: bool
+  }
 )
 
 (define-data-var next-campaign-id uint u1)
@@ -279,6 +294,111 @@
   )
 )
 
+(define-public (request-refund (campaign-id uint) (reason (string-ascii 100)))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (donation (unwrap! (map-get? donations { campaign-id: campaign-id, donor: tx-sender }) err-not-found))
+      (existing-request (map-get? refund-requests { campaign-id: campaign-id, donor: tx-sender }))
+    )
+    (asserts! (is-none existing-request) err-refund-already-processed)
+    (asserts! (or (not (get active campaign)) (not (get withdrawn campaign))) err-refund-not-allowed)
+    
+    (map-set refund-requests
+      { campaign-id: campaign-id, donor: tx-sender }
+      {
+        amount: (get amount donation),
+        matched-amount: (get matched-amount donation),
+        request-block: stacks-block-height,
+        reason: reason,
+        approved: false,
+        processed: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-refund (campaign-id uint) (donor principal))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (refund-request (unwrap! (map-get? refund-requests { campaign-id: campaign-id, donor: donor }) err-refund-not-found))
+    )
+    (asserts! (or (is-eq tx-sender (get creator campaign)) (is-eq tx-sender contract-owner)) err-owner-only)
+    (asserts! (not (get processed refund-request)) err-refund-already-processed)
+    
+    (map-set refund-requests
+      { campaign-id: campaign-id, donor: donor }
+      (merge refund-request { approved: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (process-refund (campaign-id uint))
+  (let
+    (
+      (refund-request (unwrap! (map-get? refund-requests { campaign-id: campaign-id, donor: tx-sender }) err-refund-not-found))
+      (refund-amount (get amount refund-request))
+    )
+    (asserts! (get approved refund-request) err-refund-not-allowed)
+    (asserts! (not (get processed refund-request)) err-refund-already-processed)
+    
+    (try! (as-contract (stx-transfer? refund-amount tx-sender tx-sender)))
+    
+    (map-set refund-requests
+      { campaign-id: campaign-id, donor: tx-sender }
+      (merge refund-request { processed: true })
+    )
+    
+    (ok refund-amount)
+  )
+)
+
+(define-public (auto-refund-cancelled-campaign (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (donation (unwrap! (map-get? donations { campaign-id: campaign-id, donor: tx-sender }) err-not-found))
+      (refund-amount (get amount donation))
+    )
+    (asserts! (not (get active campaign)) err-refund-not-allowed)
+    (asserts! (not (get withdrawn campaign)) err-refund-not-allowed)
+    (asserts! (is-none (map-get? refund-requests { campaign-id: campaign-id, donor: tx-sender })) err-refund-already-processed)
+    
+    (map-set refund-requests
+      { campaign-id: campaign-id, donor: tx-sender }
+      {
+        amount: refund-amount,
+        matched-amount: (get matched-amount donation),
+        request-block: stacks-block-height,
+        reason: "Auto-refund for cancelled campaign",
+        approved: true,
+        processed: false
+      }
+    )
+    
+    (try! (as-contract (stx-transfer? refund-amount tx-sender tx-sender)))
+    
+    (map-set refund-requests
+      { campaign-id: campaign-id, donor: tx-sender }
+      {
+        amount: refund-amount,
+        matched-amount: (get matched-amount donation),
+        request-block: stacks-block-height,
+        reason: "Auto-refund for cancelled campaign",
+        approved: true,
+        processed: true
+      }
+    )
+    
+    (ok refund-amount)
+  )
+)
+
 (define-read-only (get-campaign (campaign-id uint))
   (map-get? campaigns { campaign-id: campaign-id })
 )
@@ -347,6 +467,26 @@
           })
         none
       )
+    none
+  )
+)
+
+(define-read-only (get-refund-request (campaign-id uint) (donor principal))
+  (map-get? refund-requests { campaign-id: campaign-id, donor: donor })
+)
+
+(define-read-only (get-refund-status (campaign-id uint) (donor principal))
+  (match (map-get? refund-requests { campaign-id: campaign-id, donor: donor })
+    refund-request
+      (some {
+        amount: (get amount refund-request),
+        matched-amount: (get matched-amount refund-request),
+        request-block: (get request-block refund-request),
+        reason: (get reason refund-request),
+        approved: (get approved refund-request),
+        processed: (get processed refund-request),
+        eligible: (and (get approved refund-request) (not (get processed refund-request)))
+      })
     none
   )
 )
