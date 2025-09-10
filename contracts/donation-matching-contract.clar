@@ -13,6 +13,8 @@
 (define-constant err-refund-not-found (err u111))
 (define-constant err-refund-already-processed (err u112))
 (define-constant err-refund-not-allowed (err u113))
+(define-constant err-update-not-found (err u114))
+(define-constant err-empty-update (err u115))
 
 (define-map campaigns
   { campaign-id: uint }
@@ -68,6 +70,22 @@
   }
 )
 
+(define-map campaign-updates
+  { campaign-id: uint, update-id: uint }
+  {
+    title: (string-ascii 100),
+    content: (string-ascii 500),
+    creator: principal,
+    block-height: uint,
+    update-type: (string-ascii 20)
+  }
+)
+
+(define-map campaign-update-count
+  { campaign-id: uint }
+  { count: uint }
+)
+
 (define-data-var next-campaign-id uint u1)
 
 (define-public (create-campaign 
@@ -108,6 +126,11 @@
     )
     
     (map-set campaign-milestone-count
+      { campaign-id: campaign-id }
+      { count: u0 }
+    )
+    
+    (map-set campaign-update-count
       { campaign-id: campaign-id }
       { count: u0 }
     )
@@ -399,6 +422,73 @@
   )
 )
 
+(define-public (post-campaign-update 
+  (campaign-id uint) 
+  (title (string-ascii 100)) 
+  (content (string-ascii 500)) 
+  (update-type (string-ascii 20)))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (update-count-data (default-to { count: u0 } (map-get? campaign-update-count { campaign-id: campaign-id })))
+      (update-id (get count update-count-data))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (> (len title) u0) err-empty-update)
+    (asserts! (> (len content) u0) err-empty-update)
+    
+    (map-set campaign-updates
+      { campaign-id: campaign-id, update-id: update-id }
+      {
+        title: title,
+        content: content,
+        creator: tx-sender,
+        block-height: stacks-block-height,
+        update-type: update-type
+      }
+    )
+    
+    (map-set campaign-update-count
+      { campaign-id: campaign-id }
+      { count: (+ update-id u1) }
+    )
+    
+    (ok update-id)
+  )
+)
+
+(define-public (post-milestone-update (campaign-id uint) (milestone-id uint) (content (string-ascii 500)))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (milestone (unwrap! (map-get? campaign-milestones { campaign-id: campaign-id, milestone-id: milestone-id }) err-milestone-not-found))
+      (update-count-data (default-to { count: u0 } (map-get? campaign-update-count { campaign-id: campaign-id })))
+      (update-id (get count update-count-data))
+      (milestone-title (get description milestone))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (> (len content) u0) err-empty-update)
+    
+    (map-set campaign-updates
+      { campaign-id: campaign-id, update-id: update-id }
+      {
+        title: milestone-title,
+        content: content,
+        creator: tx-sender,
+        block-height: stacks-block-height,
+        update-type: "milestone"
+      }
+    )
+    
+    (map-set campaign-update-count
+      { campaign-id: campaign-id }
+      { count: (+ update-id u1) }
+    )
+    
+    (ok update-id)
+  )
+)
+
 (define-read-only (get-campaign (campaign-id uint))
   (map-get? campaigns { campaign-id: campaign-id })
 )
@@ -488,5 +578,32 @@
         eligible: (and (get approved refund-request) (not (get processed refund-request)))
       })
     none
+  )
+)
+
+(define-read-only (get-campaign-update (campaign-id uint) (update-id uint))
+  (map-get? campaign-updates { campaign-id: campaign-id, update-id: update-id })
+)
+
+(define-read-only (get-campaign-update-count (campaign-id uint))
+  (map-get? campaign-update-count { campaign-id: campaign-id })
+)
+
+(define-read-only (get-campaign-updates-summary (campaign-id uint))
+  (let
+    (
+      (update-count-data (default-to { count: u0 } (map-get? campaign-update-count { campaign-id: campaign-id })))
+      (total-updates (get count update-count-data))
+      (latest-update (if (> total-updates u0) 
+                      (map-get? campaign-updates { campaign-id: campaign-id, update-id: (- total-updates u1) })
+                      none))
+    )
+    {
+      total-updates: total-updates,
+      latest-update-block: (match latest-update
+                            update (some (get block-height update))
+                            none),
+      has-updates: (> total-updates u0)
+    }
   )
 )
