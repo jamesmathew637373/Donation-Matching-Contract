@@ -15,6 +15,9 @@
 (define-constant err-refund-not-allowed (err u113))
 (define-constant err-update-not-found (err u114))
 (define-constant err-empty-update (err u115))
+(define-constant err-tier-not-found (err u116))
+(define-constant err-tier-exists (err u117))
+(define-constant err-invalid-tier (err u118))
 
 (define-map campaigns
   { campaign-id: uint }
@@ -86,6 +89,27 @@
   { count: uint }
 )
 
+(define-map reward-tiers
+  { campaign-id: uint, tier-id: uint }
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    min-amount: uint,
+    max-backers: uint,
+    current-backers: uint
+  }
+)
+
+(define-map campaign-tier-count
+  { campaign-id: uint }
+  { count: uint }
+)
+
+(define-map donor-rewards
+  { campaign-id: uint, donor: principal }
+  { tier-id: uint, claimed: bool }
+)
+
 (define-data-var next-campaign-id uint u1)
 
 (define-public (create-campaign 
@@ -131,6 +155,11 @@
     )
     
     (map-set campaign-update-count
+      { campaign-id: campaign-id }
+      { count: u0 }
+    )
+    
+    (map-set campaign-tier-count
       { campaign-id: campaign-id }
       { count: u0 }
     )
@@ -489,6 +518,89 @@
   )
 )
 
+(define-public (create-reward-tier 
+  (campaign-id uint) 
+  (name (string-ascii 50)) 
+  (description (string-ascii 200)) 
+  (min-amount uint)
+  (max-backers uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (tier-count-data (default-to { count: u0 } (map-get? campaign-tier-count { campaign-id: campaign-id })))
+      (tier-id (get count tier-count-data))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (get active campaign) err-campaign-ended)
+    (asserts! (> min-amount u0) err-invalid-amount)
+    (asserts! (> (len name) u0) err-invalid-tier)
+    (asserts! (> max-backers u0) err-invalid-tier)
+    
+    (map-set reward-tiers
+      { campaign-id: campaign-id, tier-id: tier-id }
+      {
+        name: name,
+        description: description,
+        min-amount: min-amount,
+        max-backers: max-backers,
+        current-backers: u0
+      }
+    )
+    
+    (map-set campaign-tier-count
+      { campaign-id: campaign-id }
+      { count: (+ tier-id u1) }
+    )
+    
+    (ok tier-id)
+  )
+)
+
+(define-public (claim-reward-tier (campaign-id uint) (tier-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (tier (unwrap! (map-get? reward-tiers { campaign-id: campaign-id, tier-id: tier-id }) err-tier-not-found))
+      (donation (unwrap! (map-get? donations { campaign-id: campaign-id, donor: tx-sender }) err-not-found))
+      (existing-reward (map-get? donor-rewards { campaign-id: campaign-id, donor: tx-sender }))
+      (donation-amount (get amount donation))
+    )
+    (asserts! (is-none existing-reward) err-tier-exists)
+    (asserts! (>= donation-amount (get min-amount tier)) err-invalid-amount)
+    (asserts! (< (get current-backers tier) (get max-backers tier)) err-invalid-tier)
+    
+    (map-set donor-rewards
+      { campaign-id: campaign-id, donor: tx-sender }
+      { tier-id: tier-id, claimed: true }
+    )
+    
+    (map-set reward-tiers
+      { campaign-id: campaign-id, tier-id: tier-id }
+      (merge tier { current-backers: (+ (get current-backers tier) u1) })
+    )
+    
+    (ok tier-id)
+  )
+)
+
+(define-public (update-tier-availability (campaign-id uint) (tier-id uint) (new-max-backers uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
+      (tier (unwrap! (map-get? reward-tiers { campaign-id: campaign-id, tier-id: tier-id }) err-tier-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) err-owner-only)
+    (asserts! (>= new-max-backers (get current-backers tier)) err-invalid-tier)
+    
+    (map-set reward-tiers
+      { campaign-id: campaign-id, tier-id: tier-id }
+      (merge tier { max-backers: new-max-backers })
+    )
+    
+    (ok true)
+  )
+)
+
 (define-read-only (get-campaign (campaign-id uint))
   (map-get? campaigns { campaign-id: campaign-id })
 )
@@ -578,6 +690,42 @@
         eligible: (and (get approved refund-request) (not (get processed refund-request)))
       })
     none
+  )
+)
+
+(define-read-only (get-reward-tier (campaign-id uint) (tier-id uint))
+  (map-get? reward-tiers { campaign-id: campaign-id, tier-id: tier-id })
+)
+
+(define-read-only (get-campaign-tier-count (campaign-id uint))
+  (map-get? campaign-tier-count { campaign-id: campaign-id })
+)
+
+(define-read-only (get-donor-reward (campaign-id uint) (donor principal))
+  (map-get? donor-rewards { campaign-id: campaign-id, donor: donor })
+)
+
+(define-read-only (get-eligible-tiers (campaign-id uint) (donor principal))
+  (let
+    (
+      (donation (map-get? donations { campaign-id: campaign-id, donor: donor }))
+    )
+    (match donation
+      don
+        (let
+          (
+            (donation-amount (get amount don))
+            (tier-count-data (default-to { count: u0 } (map-get? campaign-tier-count { campaign-id: campaign-id })))
+            (total-tiers (get count tier-count-data))
+          )
+          (some {
+            donation-amount: donation-amount,
+            total-tiers: total-tiers,
+            has-claimed: (is-some (map-get? donor-rewards { campaign-id: campaign-id, donor: donor }))
+          })
+        )
+      none
+    )
   )
 )
 
