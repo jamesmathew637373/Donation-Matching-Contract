@@ -27,6 +27,7 @@
     matcher: principal,
     goal: uint,
     match-ratio: uint,
+    match-cap: uint,
     end-block: uint,
     total-donations: uint,
     total-matched: uint,
@@ -117,6 +118,7 @@
   (matcher principal)
   (goal uint)
   (match-ratio uint)
+  (match-cap uint)
   (duration uint))
   (let
     (
@@ -126,6 +128,7 @@
     (asserts! (> goal u0) err-invalid-amount)
     (asserts! (> match-ratio u0) err-invalid-amount)
     (asserts! (<= match-ratio u200) err-invalid-amount)
+    (asserts! (> match-cap u0) err-invalid-amount)
     (asserts! (> duration u0) err-invalid-amount)
     
     (map-set campaigns
@@ -136,6 +139,7 @@
         matcher: matcher,
         goal: goal,
         match-ratio: match-ratio,
+        match-cap: match-cap,
         end-block: end-block,
         total-donations: u0,
         total-matched: u0,
@@ -174,7 +178,9 @@
     (
       (campaign (unwrap! (map-get? campaigns { campaign-id: campaign-id }) err-not-found))
       (existing-donation (map-get? donations { campaign-id: campaign-id, donor: tx-sender }))
-      (match-amount (/ (* amount (get match-ratio campaign)) u100))
+      (computed-match (/ (* amount (get match-ratio campaign)) u100))
+      (remaining-match (if (> (get match-cap campaign) (get total-matched campaign)) (- (get match-cap campaign) (get total-matched campaign)) u0))
+      (actual-match-amount (if (> computed-match remaining-match) remaining-match computed-match))
       (donors (default-to { donor-list: (list) } (map-get? campaign-donors { campaign-id: campaign-id })))
     )
     (asserts! (get active campaign) err-campaign-ended)
@@ -189,7 +195,7 @@
           { campaign-id: campaign-id, donor: tx-sender }
           {
             amount: (+ (get amount some-donation) amount),
-            matched-amount: (+ (get matched-amount some-donation) match-amount),
+            matched-amount: (+ (get matched-amount some-donation) actual-match-amount),
             stacks-block-height: stacks-block-height
           }
         )
@@ -198,7 +204,7 @@
           { campaign-id: campaign-id, donor: tx-sender }
           {
             amount: amount,
-            matched-amount: match-amount,
+            matched-amount: actual-match-amount,
             stacks-block-height: stacks-block-height
           }
         )
@@ -213,11 +219,11 @@
       { campaign-id: campaign-id }
       (merge campaign {
         total-donations: (+ (get total-donations campaign) amount),
-        total-matched: (+ (get total-matched campaign) match-amount)
+        total-matched: (+ (get total-matched campaign) actual-match-amount)
       })
     )
     
-    (ok { donated: amount, matched: match-amount })
+    (ok { donated: amount, matched: actual-match-amount })
   )
 )
 
